@@ -25,6 +25,7 @@ Go 文件下载库，支持 YAML 批量配置、同批次重试续传、文件�
 - **自动清理**：下载前后自动清理未完成的临时文件
 - **错误分类**：详细的错误类型分类，便于问题排查
 - **GitHub 支持**：自动转换 GitHub blob URL 为原始内容 URL
+- **最新 Release 下载**：按资产文件名模式解析 GitHub 最新 Release，并自动使用资产提供的 SHA-256 digest
 
 ## 安装
 
@@ -109,6 +110,17 @@ group_name:  # 配置组名称，用于日志输出
 保存目录优先级为 `DownOptions.OutputForce` > `storage-dir` > 当前目录。未启用的任务不会计入结果，除非设置 `EnableForce`。
 
 相对路径基于进程工作目录，不是配置文件所在目录。批量入口要求 `filename` 是不含目录分隔符的文件名；各平台统一拒绝 `< > : " / \ | ? *`。Windows 保留名称未完整验证。重复目标路径只输出警告，不会阻止下载；请为不同任务配置不同目标路径。
+
+### GitHub 最新 Release 资产
+
+`download-urls` 支持以下格式来下载 GitHub 仓库最新 Release 中的指定资产：
+
+```yaml
+download-urls:
+  - "https://github.com/winezer0/murphysec/releases/latest?pattern=murphysec_*_linux_amd64.tar.gz"
+```
+
+`pattern` 使用 Go `path.Match` 文件名模式语法，不包含目录分隔符，并且必须恰好匹配一个资产。没有匹配或匹配到多个资产时会报错。下载器会复用同一个 HTTP 客户端查询 Release 和下载资产，因此客户端配置的代理同样适用。GitHub 资产带有 SHA-256 digest 时会自动校验；`checksum` 中显式配置的值或校验文件 URL 优先于 Release digest。普通下载 URL 的行为保持不变。
 
 ### 更新策略 (keep-updated)
 

@@ -23,6 +23,7 @@ A Go file download library with YAML batch configuration, multiple download sour
 - Cleanup of incomplete downloads before and after batch execution.
 - Classified download errors and per-task results.
 - Conversion of GitHub blob URLs to raw content URLs.
+- Latest Release downloads by asset filename pattern, with automatic SHA-256 digest verification when available.
 
 The library uses the default logger from `github.com/winezer0/slogs` directly. Configure it before the first download with `slogs.Init` or `slogs.SetDefault`.
 
@@ -104,6 +105,17 @@ group_name:              # Group name used in logs
 Destination directory priority is `DownOptions.OutputForce` > `storage-dir` > the current directory. Disabled items are excluded from results unless `EnableForce` is set.
 
 Relative paths are resolved from the process working directory, not the configuration file's directory. Batch entry points require a plain `filename` without directory separators and reject `< > : " / \ | ? *` on every platform. Windows reserved names are not fully validated. Duplicate destination paths produce warnings but do not prevent downloads; use distinct destinations for different items.
+
+### GitHub latest Release assets
+
+Use this `download-urls` form to download a named asset from the latest Release of a GitHub repository:
+
+```yaml
+download-urls:
+  - "https://github.com/winezer0/murphysec/releases/latest?pattern=murphysec_*_linux_amd64.tar.gz"
+```
+
+`pattern` uses Go `path.Match` filename-pattern syntax, cannot contain directory separators, and must match exactly one asset. A missing or ambiguous match returns an error. The Release lookup and asset download reuse the same HTTP client, including its proxy configuration. If GitHub provides an asset SHA-256 digest, it is verified automatically; an explicit `checksum` value or checksum-file URL takes precedence. Ordinary download URLs keep their existing behavior.
 
 ### Update policy (`keep-updated`)
 
