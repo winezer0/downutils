@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -73,8 +74,8 @@ func TestResolveGitHubLatestURLSelectsExactAsset(t *testing.T) {
 	releaseBody, err := json.Marshal(githubLatestRelease{
 		TagName: "v3.20.18",
 		Assets: []githubReleaseAsset{
-			{Name: "murphysec_v3.20.18_windows_amd64.zip", BrowserDownloadURL: "https://github.com/winezer0/murphysec/releases/download/v3.20.18/murphysec_v3.20.18_windows_amd64.zip", Digest: "sha256:" + digest, Size: 123},
-			{Name: "murphysec_v3.20.18_linux_amd64.tar.gz", BrowserDownloadURL: "https://github.com/winezer0/murphysec/releases/download/v3.20.18/murphysec_v3.20.18_linux_amd64.tar.gz", Digest: "sha256:" + digest, Size: 456},
+			{Name: "murphysec_v3.20.18_windows_amd64.zip", BrowserDownloadURL: "https://github.com/winezer0/murphysec/releases/download/v3.20.18/murphysec_v3.20.18_windows_amd64.zip", Digest: "sha256:" + digest},
+			{Name: "murphysec_v3.20.18_linux_amd64.tar.gz", BrowserDownloadURL: "https://github.com/winezer0/murphysec/releases/download/v3.20.18/murphysec_v3.20.18_linux_amd64.tar.gz", Digest: "sha256:" + digest},
 		},
 	})
 	if err != nil {
@@ -89,8 +90,58 @@ func TestResolveGitHubLatestURLSelectsExactAsset(t *testing.T) {
 		t.Fatal("resolveGitHubLatestURL() did not recognize the latest release URL")
 	}
 	wantURL := "https://github.com/winezer0/murphysec/releases/download/v3.20.18/murphysec_v3.20.18_linux_amd64.tar.gz"
-	if got.URL != wantURL || got.Name != "murphysec_v3.20.18_linux_amd64.tar.gz" || got.Tag != "v3.20.18" || got.Size != 456 || got.Digest != "sha256:"+digest {
+	if got.URL != wantURL || got.Digest != "sha256:"+digest {
 		t.Fatalf("resolved asset = %#v", got)
+	}
+}
+
+func TestRetryableGitHubReleaseError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "network error", err: DownloadError{Type: ErrNetworkError}, want: true},
+		{name: "timeout", err: DownloadError{Type: ErrTimeout}, want: true},
+		{name: "rate limit status", err: DownloadError{Type: "HTTP_ERROR", StatusCode: http.StatusTooManyRequests}, want: true},
+		{name: "server status", err: DownloadError{Type: "HTTP_ERROR", StatusCode: http.StatusServiceUnavailable}, want: true},
+		{name: "rate limit forbidden", err: DownloadError{Type: "HTTP_ERROR", StatusCode: http.StatusForbidden, Message: "API rate limit exceeded"}, want: true},
+		{name: "ordinary forbidden", err: DownloadError{Type: "HTTP_ERROR", StatusCode: http.StatusForbidden, Message: "access denied"}},
+		{name: "not found", err: DownloadError{Type: ErrResourceNotFound, StatusCode: http.StatusNotFound}},
+		{name: "asset pattern error", err: errors.New("GitHub release has no matching asset")},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := retryableGitHubReleaseError(test.err); got != test.want {
+				t.Fatalf("retryableGitHubReleaseError() = %t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
+func TestResolveGitHubLatestURLHonorsCancellation(t *testing.T) {
+	requestStarted := make(chan struct{})
+	client := &http.Client{Transport: githubReleaseRoundTripper(func(request *http.Request) (*http.Response, error) {
+		close(requestStarted)
+		<-request.Context().Done()
+		return nil, request.Context().Err()
+	})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, handled, err := resolveGitHubLatestURL(ctx, client, "https://github.com/owner/repo/releases/latest?pattern=tool.zip")
+		if !handled && err == nil {
+			err = errors.New("latest release URL was not handled")
+		}
+		result <- err
+	}()
+	<-requestStarted
+	cancel()
+	err := <-result
+	var downloadErr DownloadError
+	if !errors.As(err, &downloadErr) || downloadErr.Type != ErrDownloadCancelled {
+		t.Fatalf("resolveGitHubLatestURL() error = %v, want cancellation", err)
 	}
 }
 
@@ -156,7 +207,6 @@ func TestProcessSingleItemResolvesReleaseAndVerifiesAPIHash(t *testing.T) {
 			Name:               "murphysec_v3.20.18_linux_amd64.tar.gz",
 			BrowserDownloadURL: assetURL,
 			Digest:             digest,
-			Size:               int64(len(payload)),
 		}},
 	})
 	if err != nil {
@@ -207,6 +257,54 @@ func TestProcessSingleItemResolvesReleaseAndVerifiesAPIHash(t *testing.T) {
 	}
 	if !bytes.Equal(contents, payload) {
 		t.Fatalf("downloaded file = %q, want %q", contents, payload)
+	}
+
+	override := []DownItem{{
+		Module:       "murphysec",
+		FileName:     "murphysec-wrong-checksum.tar.gz",
+		StorageDir:   t.TempDir(),
+		DownloadURLs: []string{"https://github.com/winezer0/murphysec/releases/latest?pattern=murphysec_*_linux_amd64.tar.gz"},
+		Checksum:     "sha256:" + strings.Repeat("0", sha256.Size*2),
+	}}
+	overrideResult := ProcessDownItems(client, override, options)
+	if len(overrideResult) != 1 || overrideResult[0].Status != TaskStatusFailed || !strings.Contains(strings.ToLower(overrideResult[0].ErrorMsg), "checksum") {
+		t.Fatalf("configured checksum must override the release digest: %#v", overrideResult)
+	}
+}
+
+func TestProcessDownItemsDoesNotRetryInvalidAssetPattern(t *testing.T) {
+	var requests int
+	releaseBody, err := json.Marshal(githubLatestRelease{
+		TagName: "v1.0.0",
+		Assets: []githubReleaseAsset{
+			{Name: "tool_one_linux_amd64.tar.gz", BrowserDownloadURL: "https://github.com/owner/repo/releases/download/v1.0.0/tool_one_linux_amd64.tar.gz"},
+			{Name: "tool_two_linux_amd64.tar.gz", BrowserDownloadURL: "https://github.com/owner/repo/releases/download/v1.0.0/tool_two_linux_amd64.tar.gz"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: githubReleaseRoundTripper(func(request *http.Request) (*http.Response, error) {
+		requests++
+		return githubReleaseHTTPResponse(request, http.StatusOK, releaseBody), nil
+	})}
+	options := NewDefaultDownOptions()
+	options.MaxConcurrent = 1
+	options.MaxRetries = 3
+	options.DisableResume = true
+	options.ShowProgress = false
+	items := []DownItem{{
+		Module:       "tool",
+		FileName:     "tool.tar.gz",
+		StorageDir:   t.TempDir(),
+		DownloadURLs: []string{"https://github.com/owner/repo/releases/latest?pattern=tool_*_linux_amd64.tar.gz"},
+	}}
+	results := ProcessDownItems(client, items, options)
+	if len(results) != 1 || results[0].Status != TaskStatusFailed || !strings.Contains(results[0].ErrorMsg, "matched 2 assets") {
+		t.Fatalf("ProcessDownItems() = %#v, want ambiguous asset failure", results)
+	}
+	if requests != 1 {
+		t.Fatalf("GitHub API request count = %d, want 1 for deterministic asset mismatch", requests)
 	}
 }
 

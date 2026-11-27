@@ -217,6 +217,9 @@ func processSingleItem(parentCtx context.Context, client *http.Client, item Down
 							return taskInfo
 						}
 					}
+					if !retryableGitHubReleaseError(resolveErr) {
+						break retryLoop
+					}
 					if attempt < downOptions.MaxRetries {
 						waitTime := time.Duration(attempt) * 2 * time.Second
 						slogs.Infof("waiting %v before retrying GitHub release lookup...", waitTime)

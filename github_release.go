@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -39,15 +40,11 @@ type githubReleaseAsset struct {
 	Name               string `json:"name"`
 	BrowserDownloadURL string `json:"browser_download_url"`
 	Digest             string `json:"digest"`
-	Size               int64  `json:"size"`
 }
 
 type resolvedGitHubAsset struct {
-	Name   string
 	URL    string
 	Digest string
-	Tag    string
-	Size   int64
 }
 
 // resolveGitHubLatestURL resolves a GitHub releases/latest URL with a pattern query.
@@ -75,7 +72,7 @@ func resolveGitHubLatestURL(ctx context.Context, client *http.Client, sourceURL 
 
 	response, err := client.Do(request)
 	if err != nil {
-		return resolvedGitHubAsset{}, true, classifyError(err, 0)
+		return resolvedGitHubAsset{}, true, classifyGitHubReleaseTransportError(err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
@@ -84,7 +81,7 @@ func resolveGitHubLatestURL(ctx context.Context, client *http.Client, sourceURL 
 
 	body, err := io.ReadAll(io.LimitReader(response.Body, githubReleaseResponseMaxSize+1))
 	if err != nil {
-		return resolvedGitHubAsset{}, true, fmt.Errorf("read GitHub release response: %w", err)
+		return resolvedGitHubAsset{}, true, classifyGitHubReleaseBodyReadError(err)
 	}
 	if len(body) > githubReleaseResponseMaxSize {
 		return resolvedGitHubAsset{}, true, errors.New("GitHub release response exceeds 2 MiB")
@@ -109,12 +106,56 @@ func resolveGitHubLatestURL(ctx context.Context, client *http.Client, sourceURL 
 		return resolvedGitHubAsset{}, true, err
 	}
 	return resolvedGitHubAsset{
-		Name:   asset.Name,
 		URL:    asset.BrowserDownloadURL,
 		Digest: digest,
-		Tag:    release.TagName,
-		Size:   asset.Size,
 	}, true, nil
+}
+
+func classifyGitHubReleaseTransportError(err error) error {
+	classified := classifyError(err, 0)
+	var downloadErr DownloadError
+	if errors.As(classified, &downloadErr) {
+		return classified
+	}
+	var urlError *url.Error
+	if errors.As(err, &urlError) {
+		err = urlError.Err
+	}
+	var operationError *net.OpError
+	if errors.As(err, &operationError) {
+		return DownloadError{Message: fmt.Sprintf("GitHub release request failed: %v", err), Type: ErrNetworkError}
+	}
+	var dnsError *net.DNSError
+	if errors.As(err, &dnsError) && (dnsError.IsTimeout || dnsError.IsTemporary) {
+		return DownloadError{Message: fmt.Sprintf("GitHub release request failed: %v", err), Type: ErrNetworkError}
+	}
+	return fmt.Errorf("GitHub release request failed: %w", err)
+}
+
+func classifyGitHubReleaseBodyReadError(err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return classifyGitHubReleaseTransportError(err)
+	}
+	return DownloadError{Message: fmt.Sprintf("read GitHub release response: %v", err), Type: ErrNetworkError}
+}
+
+func retryableGitHubReleaseError(err error) bool {
+	var downloadErr DownloadError
+	if !errors.As(err, &downloadErr) {
+		return false
+	}
+	switch downloadErr.Type {
+	case ErrNetworkError, ErrTimeout:
+		return true
+	}
+	switch downloadErr.StatusCode {
+	case http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return true
+	case http.StatusForbidden:
+		return strings.Contains(strings.ToLower(downloadErr.Message), "rate limit")
+	default:
+		return downloadErr.StatusCode >= http.StatusInternalServerError
+	}
 }
 
 func parseGitHubLatestSourceURL(rawURL string) (githubLatestSource, bool, error) {
