@@ -182,6 +182,8 @@ func processSingleItem(parentCtx context.Context, client *http.Client, item Down
 			downloadURL = convertGitHubURL(url)
 			slogs.Debugf("converted GitHub URL: %s -> %s", url, downloadURL)
 		}
+		releaseResolved := false
+		releaseDigest := ""
 
 		hasTriedUrls = true
 		urlFailed404 := false
@@ -200,6 +202,41 @@ func processSingleItem(parentCtx context.Context, client *http.Client, item Down
 
 			// 创建带超时的context
 			ctx, cancel := context.WithTimeout(parentCtx, time.Duration(downOptions.IdleTimeout)*time.Second)
+			if !releaseResolved {
+				resolvedAsset, isGitHubRelease, resolveErr := resolveGitHubLatestURL(ctx, client, url)
+				if resolveErr != nil {
+					cancel()
+					var downloadErr DownloadError
+					taskInfo.ErrorMsg = resolveErr.Error()
+					if errors.As(resolveErr, &downloadErr) {
+						switch downloadErr.Type {
+						case ErrResourceNotFound:
+							urlFailed404 = true
+							break retryLoop
+						case ErrDownloadCancelled:
+							return taskInfo
+						}
+					}
+					if attempt < downOptions.MaxRetries {
+						waitTime := time.Duration(attempt) * 2 * time.Second
+						slogs.Infof("waiting %v before retrying GitHub release lookup...", waitTime)
+						select {
+						case <-time.After(waitTime):
+							continue
+						case <-parentCtx.Done():
+							taskInfo.ErrorMsg = fmt.Sprintf("GitHub release lookup cancelled: %v", parentCtx.Err())
+							allUrlsNotFound = false
+							break retryLoop
+						}
+					}
+					break retryLoop
+				}
+				if isGitHubRelease {
+					downloadURL = resolvedAsset.URL
+					releaseDigest = resolvedAsset.Digest
+				}
+				releaseResolved = true
+			}
 
 			// 执行下载
 			taskConfig := &DownloadTaskConfig{
@@ -212,6 +249,9 @@ func processSingleItem(parentCtx context.Context, client *http.Client, item Down
 				ShowProgress:    downOptions.ShowProgress,
 				onProgress:      downOptions.OnProgress,
 				MaxSpeed:        downOptions.MaxSpeed,
+			}
+			if taskConfig.Checksum == "" {
+				taskConfig.Checksum = releaseDigest
 			}
 			if err := downloadFile(ctx, client, downloadURL, storePath, taskConfig); err != nil {
 				cancel()
