@@ -69,7 +69,7 @@ func TestParseGitHubLatestSourceURL(t *testing.T) {
 	}
 }
 
-func TestResolveGitHubLatestURLSelectsExactAsset(t *testing.T) {
+func TestResolveGitHubReleaseReturnsTagAndExactAsset(t *testing.T) {
 	digest := strings.Repeat("a", sha256.Size*2)
 	releaseBody, err := json.Marshal(githubLatestRelease{
 		TagName: "v3.20.18",
@@ -82,16 +82,54 @@ func TestResolveGitHubLatestURLSelectsExactAsset(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := githubReleaseTestClient(t, http.StatusOK, releaseBody)
-	got, handled, err := resolveGitHubLatestURL(context.Background(), client, "https://github.com/winezer0/murphysec/releases/latest?pattern=murphysec_*_linux_amd64.tar.gz")
+	got, handled, err := ResolveGitHubRelease(context.Background(), client, "https://github.com/winezer0/murphysec/releases/latest?pattern=murphysec_*_linux_amd64.tar.gz")
 	if err != nil {
-		t.Fatalf("resolveGitHubLatestURL() error = %v", err)
+		t.Fatalf("ResolveGitHubRelease() error = %v", err)
 	}
 	if !handled {
-		t.Fatal("resolveGitHubLatestURL() did not recognize the latest release URL")
+		t.Fatal("ResolveGitHubRelease() did not recognize the latest release URL")
 	}
 	wantURL := "https://github.com/winezer0/murphysec/releases/download/v3.20.18/murphysec_v3.20.18_linux_amd64.tar.gz"
-	if got.URL != wantURL || got.Digest != "sha256:"+digest {
-		t.Fatalf("resolved asset = %#v", got)
+	if got.TagName != "v3.20.18" || got.AssetName != "murphysec_v3.20.18_linux_amd64.tar.gz" || got.DownloadURL != wantURL || got.Digest != "sha256:"+digest {
+		t.Fatalf("release info = %#v", got)
+	}
+}
+
+func TestIsGitHubLatestReleaseURL(t *testing.T) {
+	tests := []struct {
+		name string
+		url  string
+		want bool
+	}{
+		{name: "latest release route", url: "https://github.com/owner/repo/releases/latest?pattern=tool_*.zip", want: true},
+		{name: "ordinary host", url: "https://downloads.example.test/tool.zip"},
+		{name: "fixed GitHub asset", url: "https://github.com/owner/repo/releases/download/v1.0/tool.zip"},
+		{name: "lookalike hostname", url: "https://github.com.example.test/owner/repo/releases/latest?pattern=tool.zip"},
+		{name: "GitHub in query only", url: "https://downloads.example.test/tool.zip?source=github.com/owner/repo/releases/latest"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := IsGitHubLatestReleaseURL(test.url); got != test.want {
+				t.Fatalf("IsGitHubLatestReleaseURL(%q) = %t, want %t", test.url, got, test.want)
+			}
+		})
+	}
+}
+
+func TestResolveGitHubReleaseLeavesOrdinaryURLsUntouched(t *testing.T) {
+	client := &http.Client{Transport: githubReleaseRoundTripper(func(*http.Request) (*http.Response, error) {
+		t.Fatal("ordinary URL unexpectedly triggered an API request")
+		return nil, nil
+	})}
+	for _, source := range []string{
+		"https://downloads.example.test/tool.zip",
+		"https://github.com/owner/repo/releases/download/v1.0/tool.zip",
+		"https://github.com.example.test/owner/repo/releases/latest?pattern=tool.zip",
+	} {
+		got, handled, err := ResolveGitHubRelease(context.Background(), client, source)
+		if err != nil || handled || got != (GitHubReleaseInfo{}) {
+			t.Fatalf("ResolveGitHubRelease(%q) = %#v, %t, %v; want empty, false, nil", source, got, handled, err)
+		}
 	}
 }
 

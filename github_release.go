@@ -42,20 +42,29 @@ type githubReleaseAsset struct {
 	Digest             string `json:"digest"`
 }
 
-type resolvedGitHubAsset struct {
-	URL    string
-	Digest string
+// GitHubReleaseInfo contains release metadata and the uniquely matched asset.
+type GitHubReleaseInfo struct {
+	TagName     string
+	AssetName   string
+	DownloadURL string
+	Digest      string
 }
 
-// resolveGitHubLatestURL resolves a GitHub releases/latest URL with a pattern query.
-// It returns handled=false for ordinary download URLs.
-func resolveGitHubLatestURL(ctx context.Context, client *http.Client, sourceURL string) (resolvedGitHubAsset, bool, error) {
+// IsGitHubLatestReleaseURL reports whether sourceURL targets the GitHub latest-release route.
+func IsGitHubLatestReleaseURL(sourceURL string) bool {
+	_, handled, _ := parseGitHubLatestSourceURL(sourceURL)
+	return handled
+}
+
+// ResolveGitHubRelease resolves a GitHub latest-release URL to its tag and matching asset.
+// It returns handled=false for ordinary download URLs without making a request.
+func ResolveGitHubRelease(ctx context.Context, client *http.Client, sourceURL string) (GitHubReleaseInfo, bool, error) {
 	source, handled, err := parseGitHubLatestSourceURL(sourceURL)
 	if !handled || err != nil {
-		return resolvedGitHubAsset{}, handled, err
+		return GitHubReleaseInfo{}, handled, err
 	}
 	if client == nil {
-		return resolvedGitHubAsset{}, true, errors.New("HTTP client must not be nil")
+		return GitHubReleaseInfo{}, true, errors.New("HTTP client must not be nil")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -64,7 +73,7 @@ func resolveGitHubLatestURL(ctx context.Context, client *http.Client, sourceURL 
 	apiURL := "https://" + githubAPIHost + "/repos/" + url.PathEscape(source.Owner) + "/" + url.PathEscape(source.Repository) + "/releases/latest"
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
-		return resolvedGitHubAsset{}, true, fmt.Errorf("create GitHub release request: %w", err)
+		return GitHubReleaseInfo{}, true, fmt.Errorf("create GitHub release request: %w", err)
 	}
 	request.Header.Set("Accept", "application/vnd.github+json")
 	request.Header.Set("User-Agent", githubReleaseUserAgent)
@@ -72,43 +81,49 @@ func resolveGitHubLatestURL(ctx context.Context, client *http.Client, sourceURL 
 
 	response, err := client.Do(request)
 	if err != nil {
-		return resolvedGitHubAsset{}, true, classifyGitHubReleaseTransportError(err)
+		return GitHubReleaseInfo{}, true, classifyGitHubReleaseTransportError(err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return resolvedGitHubAsset{}, true, githubReleaseResponseError(response)
+		return GitHubReleaseInfo{}, true, githubReleaseResponseError(response)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(response.Body, githubReleaseResponseMaxSize+1))
 	if err != nil {
-		return resolvedGitHubAsset{}, true, classifyGitHubReleaseBodyReadError(err)
+		return GitHubReleaseInfo{}, true, classifyGitHubReleaseBodyReadError(err)
 	}
 	if len(body) > githubReleaseResponseMaxSize {
-		return resolvedGitHubAsset{}, true, errors.New("GitHub release response exceeds 2 MiB")
+		return GitHubReleaseInfo{}, true, errors.New("GitHub release response exceeds 2 MiB")
 	}
 	var release githubLatestRelease
 	if err := json.Unmarshal(body, &release); err != nil {
-		return resolvedGitHubAsset{}, true, fmt.Errorf("decode GitHub release response: %w", err)
+		return GitHubReleaseInfo{}, true, fmt.Errorf("decode GitHub release response: %w", err)
 	}
 	if release.Draft || release.Prerelease || strings.TrimSpace(release.TagName) == "" {
-		return resolvedGitHubAsset{}, true, errors.New("GitHub latest release response has no stable release tag")
+		return GitHubReleaseInfo{}, true, errors.New("GitHub latest release response has no stable release tag")
 	}
 
 	asset, err := selectGitHubReleaseAsset(release.Assets, source.AssetPattern)
 	if err != nil {
-		return resolvedGitHubAsset{}, true, err
+		return GitHubReleaseInfo{}, true, err
 	}
 	if err := validateGitHubBrowserDownloadURL(asset.BrowserDownloadURL, source.Owner, source.Repository, asset.Name); err != nil {
-		return resolvedGitHubAsset{}, true, err
+		return GitHubReleaseInfo{}, true, err
 	}
 	digest, err := normalizeGitHubAssetDigest(asset.Digest)
 	if err != nil {
-		return resolvedGitHubAsset{}, true, err
+		return GitHubReleaseInfo{}, true, err
 	}
-	return resolvedGitHubAsset{
-		URL:    asset.BrowserDownloadURL,
-		Digest: digest,
+	return GitHubReleaseInfo{
+		TagName:     strings.TrimSpace(release.TagName),
+		AssetName:   asset.Name,
+		DownloadURL: asset.BrowserDownloadURL,
+		Digest:      digest,
 	}, true, nil
+}
+
+func resolveGitHubLatestURL(ctx context.Context, client *http.Client, sourceURL string) (GitHubReleaseInfo, bool, error) {
+	return ResolveGitHubRelease(ctx, client, sourceURL)
 }
 
 func classifyGitHubReleaseTransportError(err error) error {

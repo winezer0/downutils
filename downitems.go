@@ -235,7 +235,7 @@ func processSingleItem(parentCtx context.Context, client *http.Client, item Down
 					break retryLoop
 				}
 				if isGitHubRelease {
-					downloadURL = resolvedAsset.URL
+					downloadURL = resolvedAsset.DownloadURL
 					releaseDigest = resolvedAsset.Digest
 				}
 				releaseResolved = true
