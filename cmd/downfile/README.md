@@ -81,9 +81,9 @@ downfile --config config.yaml --ll debug --lf download.log --cf json
 
 ## 续传与结果
 
-同一批次重试可复用 `.download` 临时文件。批量入口在执行前后会清理这些文件，因此不保证跨次运行 CLI 时续传。建议使用专用下载目录，详情见[续传与临时文件](../../README.md#续传与临时文件)。
+可验证的 `.download` 片段与相邻 `.meta` 元数据会保留，再次运行 CLI 可安全续传。调用者负责废弃片段的容量管理，详见[续传与临时文件](../../README.md#续传与临时文件)。
 
-配置的大小和校验和检查在临时文件上完成，通过后才替换目标，失败保留旧目标。现有续传不验证 ETag/Last-Modified；可变 URL 应使用 `--disable-resume`。
+配置的大小和校验和检查通过后才替换目标，失败保留旧目标。续传验证强 ETag、最终 URL 和完整范围；版本变化自动重新下载，`--disable-resume` 可强制从头下载。
 
 CLI 的汇总和逐项结果由 slogs 记录到 stdout（受日志级别及格式开关影响），致命错误和失败摘要写入 stderr。帮助和程序提示为英文，版本输出写入 stdout。进度使用 ASCII 字符并写入 stderr；仅在 stderr 是终端且 TERM 不为 dumb 时显示，仅重定向 stdout 不会关闭进度。
 

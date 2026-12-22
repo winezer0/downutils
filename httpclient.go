@@ -79,6 +79,19 @@ func HttpGet(ctx context.Context, client *http.Client, downloadUrl string) (*htt
 // HttpGetWithRange 发送HTTP GET请求，支持Range头(断点续传)
 // rangeStart: 已下载的字节数，为0时不使用Range头
 func HttpGetWithRange(ctx context.Context, client *http.Client, downloadUrl string, rangeStart int64) (*http.Response, error) {
+	resp, err := requestDownloadRange(ctx, client, downloadUrl, rangeStart, "")
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		resp.Body.Close()
+		return nil, classifyError(fmt.Errorf("HTTP request failed"), resp.StatusCode)
+	}
+	return resp, nil
+}
+
+// requestDownloadRange leaves status handling to the representation validator.
+func requestDownloadRange(ctx context.Context, client *http.Client, downloadUrl string, rangeStart int64, etag string) (*http.Response, error) {
 	// 创建HTTP请求
 	req, err := http.NewRequestWithContext(ctx, "GET", downloadUrl, nil)
 	if err != nil {
@@ -90,7 +103,11 @@ func HttpGetWithRange(ctx context.Context, client *http.Client, downloadUrl stri
 
 	// 如果已下载部分数据，添加Range头实现断点续传
 	if rangeStart > 0 {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", rangeStart))
+		req.Header.Set(headerRange, fmt.Sprintf("bytes=%d-", rangeStart))
+	}
+	req.Header.Set(headerAcceptEncoding, encodingIdentity)
+	if etag != "" {
+		req.Header.Set(headerIfMatch, etag)
 	}
 
 	// 发送请求
@@ -102,11 +119,6 @@ func HttpGetWithRange(ctx context.Context, client *http.Client, downloadUrl stri
 	// 检查响应状态
 	// 200 OK: 完整下载(服务器不支持Range或从头开始)
 	// 206 Partial Content: 断点续传成功
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		resp.Body.Close()
-		return nil, classifyError(fmt.Errorf("HTTP request failed"), resp.StatusCode)
-	}
-
 	return resp, nil
 }
 

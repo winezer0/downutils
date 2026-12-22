@@ -120,6 +120,7 @@ func TestReadIdleTimeoutStopsStalledResponse(t *testing.T) {
 func TestSuccessfulResumeRecordedBeforeRename(t *testing.T) {
 	var gets atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"v1"`)
 		if r.Method == http.MethodHead {
 			w.Header().Set("Accept-Ranges", "bytes")
 			return

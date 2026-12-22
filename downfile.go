@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -90,110 +91,41 @@ func downloadFile(ctx context.Context, client *http.Client, downloadUrl, storePa
 		return fmt.Errorf("failed to create directory: %w", err)
 	}
 
-	// 生成精确的临时文件名(基于URL哈希，避免不同任务冲突)
 	tempFile := generateTempFileName(storePath, downloadUrl)
-
-	// 检查是否存在未完成的临时文件(支持断点续传)
-	var downloadedBytes int64 = 0
-	var outFile *os.File
-	var err error
-
-	existingTempFile := findIncompleteTempFile(storePath, downloadUrl)
-	if existingTempFile != "" && !taskConfig.DisableResume {
-		info, statErr := os.Stat(existingTempFile)
-		if statErr == nil && info.Size() > 0 {
-			slogs.Infof("found incomplete file %s, resuming download from %d bytes", existingTempFile, info.Size())
-			downloadedBytes = info.Size()
-			outFile, err = os.OpenFile(existingTempFile, os.O_APPEND|os.O_WRONLY, 0644)
-			if err != nil {
-				return fmt.Errorf("failed to open partial file: %w", err)
-			}
-			tempFile = existingTempFile
-		}
-	}
-
-	// 如果没有找到可续传的临时文件，创建新的
-	if outFile == nil {
-		outFile, err = os.Create(tempFile)
-		if err != nil {
-			return DownloadError{
-				Message: fmt.Sprintf("failed to create temp file: %v", err),
-				Type:    ErrCreateTempFile,
-			}
-		}
-	}
-
-	// 使用defer确保在函数退出时处理临时文件
-	var downloadSuccess bool
-	var fileClosed bool
-	defer func() {
-		if !fileClosed {
-			if err := outFile.Close(); err != nil {
-				slogs.Warnf("failed to close file: %v", err)
-			}
-			fileClosed = true
-		}
-		if !downloadSuccess {
-			// 下载失败，保留临时文件以便后续续传
-			slogs.Infof("download failed, keeping temp file %s for resume", tempFile)
-		}
-	}()
-
-	// 尝试下载，支持断点续传失败后降级为完整下载
-	resp, actualDownloadedBytes, err := downloadWithResumeFallback(ctx, client, downloadUrl, downloadedBytes)
+	download, err := prepareArchiveResponse(ctx, client, downloadUrl, tempFile, taskConfig.DisableResume)
 	if err != nil {
 		if ctx.Err() != nil {
 			return classifyError(context.Cause(ctx), 0)
 		}
 		return err
 	}
-	if resp == nil {
-		resp, err = HttpGetWithRange(ctx, client, downloadUrl, 0)
-		if err != nil {
-			return err
-		}
-	}
+	resp := download.response
 	defer resp.Body.Close()
 	if taskConfig.ReadIdleTimeout > 0 {
 		resp.Body = &idleReadCloser{ReadCloser: resp.Body, timeout: time.Duration(taskConfig.ReadIdleTimeout) * time.Second, cancel: cancelRead}
 	}
-
-	// 如果发生了降级(从断点续传降级为完整下载)，需要重置文件
-	if actualDownloadedBytes != downloadedBytes {
-		slogs.Infof("resume failed, falling back to full download")
-		// 关闭当前文件并重新创建
-		if err := outFile.Close(); err != nil {
-			slogs.Warnf("failed to close file before fallback: %v", err)
-		}
-		outFile, err = os.Create(tempFile)
-		if err != nil {
-			fileClosed = true
-			return fmt.Errorf("failed to recreate temp file for full download: %w", err)
-		}
-		fileClosed = false
-		downloadedBytes = 0
-
-	}
-
-	// 获取文件大小
-	var fileSize int64
-	if resp.StatusCode == http.StatusPartialContent {
-		// 断点续传响应，解析 Content-Range 头
-		contentRange := resp.Header.Get("Content-Range")
-		if contentRange != "" {
-			// 格式：bytes start-end/total
-			var start, end, total int64
-			_, err := fmt.Sscanf(contentRange, "bytes %d-%d/%d", &start, &end, &total)
-			if err == nil {
-				fileSize = total
-			}
-		}
-	} else {
-		fileSize = resp.ContentLength
-	}
+	downloadedBytes, fileSize := download.offset, download.total
 	if taskConfig.MaxSize > 0 && (fileSize > taskConfig.MaxSize || downloadedBytes > taskConfig.MaxSize) {
 		return DownloadError{Message: fmt.Sprintf("download size exceeds maximum of %d bytes", taskConfig.MaxSize), Type: ErrMaximumSizeExceeded}
 	}
+	outFile, err := openArchivePartial(tempFile, downloadUrl, download)
+	if err != nil {
+		return err
+	}
+	var downloadSuccess, fileClosed bool
+	keepPartial := download.resumable
+	defer func() {
+		if !fileClosed {
+			if err := outFile.Close(); err != nil {
+				slogs.Warnf("failed to close file: %v", err)
+			}
+		}
+		if !downloadSuccess && !keepPartial {
+			if err := discardPartial(tempFile); err != nil {
+				slogs.Warnf("failed to discard invalid partial: %v", err)
+			}
+		}
+	}()
 	fileName := filepath.Base(storePath)
 
 	// 根据showProgress选项和文件大小决定使用何种进度显示
@@ -228,6 +160,7 @@ func downloadFile(ctx context.Context, client *http.Client, downloadUrl, storePa
 			FileName:   fileName,
 			Downloaded: downloadedBytes,
 			Total:      total,
+			TotalKnown: fileSize >= 0,
 		}, taskConfig.onProgress)
 		writer = callbackWriter
 	}
@@ -242,6 +175,9 @@ func downloadFile(ctx context.Context, client *http.Client, downloadUrl, storePa
 	}
 
 	// 复制内容，支持context取消
+	if fileSize >= 0 && fileSize-downloadedBytes < math.MaxInt64 {
+		reader = io.LimitReader(reader, fileSize-downloadedBytes+1)
+	}
 	buf := make([]byte, DownloadBufferSize)
 	written, err := copyWithContext(ctx, writer, reader, buf)
 	if callbackWriter != nil {
@@ -258,10 +194,17 @@ func downloadFile(ctx context.Context, client *http.Client, downloadUrl, storePa
 		return classifyError(err, resp.StatusCode)
 	}
 	if taskConfig.MaxSize > 0 && written+downloadedBytes > taskConfig.MaxSize {
+		keepPartial = false
 		return DownloadError{Message: fmt.Sprintf("download size exceeds maximum of %d bytes", taskConfig.MaxSize), Type: ErrMaximumSizeExceeded}
 	}
 
 	// 关闭文件，确保内容写入磁盘
+	if fileSize >= 0 && written+downloadedBytes != fileSize {
+		if written+downloadedBytes > fileSize {
+			keepPartial = false
+		}
+		return DownloadError{Message: errIncompleteDownload, Type: ErrNetworkError}
+	}
 	if err := outFile.Close(); err != nil {
 		return fmt.Errorf("failed to close file: %w", err)
 	}
@@ -275,6 +218,7 @@ func downloadFile(ctx context.Context, client *http.Client, downloadUrl, storePa
 			return fmt.Errorf("file size verification failed: %w", verifyErr)
 		}
 		if !match {
+			keepPartial = false
 			return DownloadError{
 				Message: fmt.Sprintf("file size mismatch: expected %d bytes, got %d bytes", parsedSize.Size, actualSize),
 				Type:    ErrChecksumMismatch,
@@ -290,6 +234,7 @@ func downloadFile(ctx context.Context, client *http.Client, downloadUrl, storePa
 			return fmt.Errorf("checksum verification failed: %w", verifyErr)
 		}
 		if !match {
+			keepPartial = false
 			return DownloadError{
 				Message: fmt.Sprintf("checksum mismatch: expected %s:%s, got %s:%s",
 					parsedChecksum.Type, parsedChecksum.Value, parsedChecksum.Type, actual),
@@ -306,7 +251,10 @@ func downloadFile(ctx context.Context, client *http.Client, downloadUrl, storePa
 		return fmt.Errorf("failed to replace target file: %w", err)
 	}
 	downloadSuccess = true
-	taskConfig.resumed = actualDownloadedBytes > 0
+	taskConfig.resumed = download.offset > 0
+	if err := discardResumeMetadata(tempFile); err != nil {
+		slogs.Warnf("failed to remove completed resume identity: %v", err)
+	}
 	return nil
 }
 
@@ -315,68 +263,4 @@ func generateTempFileName(storePath, downloadUrl string) string {
 	hash := sha256.Sum256([]byte(downloadUrl))
 	hashStr := hex.EncodeToString(hash[:8]) // 使用前16位哈希
 	return storePath + "." + hashStr + ".download"
-}
-
-// findIncompleteTempFile 查找未完成的临时文件(基于URL哈希精确匹配)
-func findIncompleteTempFile(storePath, downloadUrl string) string {
-	expectedTempFile := generateTempFileName(storePath, downloadUrl)
-	if fileExists(expectedTempFile) {
-		return expectedTempFile
-	}
-	return ""
-}
-
-// downloadWithResumeFallback 尝试断点续传，失败后自动降级为完整下载
-// 返回响应、实际下载的起始字节数、错误
-func downloadWithResumeFallback(ctx context.Context, client *http.Client, downloadUrl string, resumeFrom int64) (*http.Response, int64, error) {
-	if resumeFrom == 0 {
-		// 无需续传，直接下载
-		resp, err := HttpGetWithRange(ctx, client, downloadUrl, 0)
-		return resp, 0, err
-	}
-
-	// 先发送一个轻量请求检查服务器是否支持 Range 请求
-	checkResp, err := HttpHeadRequest(ctx, client, downloadUrl)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, 0, ctx.Err()
-		}
-		slogs.Warnf("failed to check server range support, falling back to full download: %v", err)
-		return nil, 0, nil // 返回nil响应，由调用方处理
-	}
-
-	// 检查 Accept-Ranges 头
-	acceptRanges := checkResp.Header.Get("Accept-Ranges")
-	if acceptRanges != "bytes" {
-		slogs.Warnf("server does not support range requests (Accept-Ranges: %s), falling back to full download", acceptRanges)
-		checkResp.Body.Close()
-		return nil, 0, nil
-	}
-	checkResp.Body.Close()
-
-	// 服务器支持 Range 请求，尝试断点续传
-	resp, err := HttpGetWithRange(ctx, client, downloadUrl, resumeFrom)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, 0, ctx.Err()
-		}
-		slogs.Warnf("resume request failed, falling back to full download: %v", err)
-		return nil, 0, nil
-	}
-
-	// 检查响应状态
-	if resp.StatusCode == http.StatusPartialContent {
-		// 续传成功
-		return resp, resumeFrom, nil
-	}
-
-	if resp.StatusCode == http.StatusOK {
-		// 服务器返回完整文件，说明续传失败(可能文件已变更)
-		slogs.Warnf("server returned 200 OK instead of 206, file may have changed, falling back to full download")
-		return resp, 0, nil
-	}
-
-	// 其他错误状态码
-	slogs.Warnf("resume request returned status %d, falling back to full download", resp.StatusCode)
-	return resp, 0, nil
 }

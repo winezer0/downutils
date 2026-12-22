@@ -81,9 +81,9 @@ Disabling console logging does not disable progress; also set `--no-bar` to supp
 
 ## Resume and results
 
-Temporary `.download` files can be reused during retries within one batch. The batch entry point cleans these files before and after execution, so resume across CLI invocations is not guaranteed. Use a dedicated download directory; see [resume and temporary files](../../README.en.md#resume-and-temporary-files).
+Verified `.download` partials and adjacent `.meta` identity files survive CLI invocations. Callers manage abandoned partials and capacity; see [resume and temporary files](../../README.en.md#resume-and-temporary-files).
 
-Configured size and checksum checks run against temporary files before replacing the destination; verification failure preserves the old destination. Resume does not validate ETag/Last-Modified; use `--disable-resume` for mutable URLs.
+Configured size and checksum checks run before destination replacement; failures preserve the old destination. Resume validates the strong ETag, final URL and complete range. Changed representations restart automatically; `--disable-resume` forces a full download.
 
 Summaries and per-task results use slogs on stdout, subject to logging level/format settings. Fatal errors and failure summaries go to stderr. Help and program messages use English; version output uses stdout. ASCII progress uses stderr only when it is a terminal and TERM is not dumb; redirecting stdout alone does not disable progress.
 

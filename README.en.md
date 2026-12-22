@@ -20,7 +20,7 @@ A Go file download library with YAML batch configuration, multiple download sour
 - Per-download rate limits using a token bucket.
 - Update policies based on file modification time, in hours or days.
 - HTTP and SOCKS5 proxies, with environment proxy support when no explicit proxy is set.
-- Cleanup of incomplete downloads before and after batch execution.
+- Verified partials retained across batches and processes; task metadata removed on success.
 - Classified download errors and per-task results.
 - Conversion of GitHub blob URLs to raw content URLs.
 - Latest Release downloads by asset filename pattern, with automatic SHA-256 digest verification when available.
@@ -173,7 +173,7 @@ Use the context variants to propagate cancellation to HTTP requests, transfers, 
 
 Individual download failures and cancellations are reported in `DownloadResult.TaskInfos` and `FailedItems`; the returned top-level error can still be nil. Always inspect task results.
 
-Set `DownOptions.OnProgress` to receive byte progress. It runs synchronously in the goroutine performing the download, so keep the callback brief; with `MaxConcurrent > 1`, it may be called concurrently. `Total` is zero when the response size is unknown; for resumed downloads, `Downloaded` includes bytes already present in the partial file. It is called about every 100 ms and once at the start and end of each attempt. Use the task result to determine whether the download ultimately succeeded.
+Set `DownOptions.OnProgress` to receive byte progress. It runs synchronously in the goroutine performing the download, so keep the callback brief; with `MaxConcurrent > 1`, it may be called concurrently. `TotalKnown` distinguishes a known zero length from an unknown size; for resumed downloads, `Downloaded` includes existing partial bytes. It is called about every 100 ms and once at the start and end of each attempt. Use the task result to determine whether the download ultimately succeeded.
 
 ```go
 options := downutils.NewDefaultDownOptions()
@@ -184,7 +184,7 @@ options.OnProgress = func(p downutils.Progress) {
 
 All batch entry points perform the same configuration and option validation. A custom client must be non-nil; the caller owns its idle connection cleanup.
 
-`ProcessDownItems(client, items, options)` is a lower-level single-group entry point. It validates options but does not perform batch task-field validation, enable filtering, or before/after cleanup, and it has no exported Context variant. Prefer the batch entry points for most integrations.
+`ProcessDownItems(client, items, options)` is a lower-level single-group entry point. It validates options but does not perform batch task-field validation or enable filtering, and it has no exported Context variant. Prefer the batch entry points for most integrations.
 
 ### Configuration loading and defaults
 
@@ -201,7 +201,7 @@ func DefaultClientConfig() *HttpClientConfig
 
 ```go
 type DownOptions struct {
-    DisableResume  bool   // Restart each attempt; useful for mutable URLs
+    DisableResume  bool   // Force each attempt to restart
     OutputForce    string // Override destination directories; default empty
     UpdateForce    bool   // Ignore update policies
     EnableForce    bool   // Include disabled items
@@ -312,12 +312,12 @@ options.MaxSpeed = 1024 * 1024 // 1 MiB/s per download
 options.UpdateForce = true   // Ignore keep-updated
 options.EnableForce = true   // Include enable=false items
 options.OutputForce = "./downloads"
-options.DisableResume = true // Restart attempts for URLs whose content can change
+options.DisableResume = true // Force full downloads instead of validated resume
 
 result, err := downutils.ExecuteDownloads(options, config)
 ```
 
-These options can be used independently. If URLs can serve different content between attempts, `DisableResume` avoids appending data from a different version.
+These options can be used independently. Resume validates the remote representation; `DisableResume` forces every attempt to restart.
 
 ## Errors
 
@@ -344,13 +344,13 @@ These constants describe internal classification; not every error is converted t
 
 ## Resume and temporary files
 
-Temporary filenames follow `<destination>.<URL hash>.download`. Subsequent attempts within a batch can resume from the same temporary file. If the server does not support Range requests, the download restarts from the beginning.
+Temporary filenames follow `<destination>.<URL hash>.download`. Adjacent `.meta` files record the source URL, final URL, strong ETag and total length. Verified partials survive failures and cancellation and can be resumed across batches and processes.
 
-Resume does not currently validate ETag/Last-Modified. Use `DisableResume=true` for URLs whose content can change. Configured size and checksum checks run against the temporary file before destination replacement: Windows uses MoveFileEx and Linux/macOS use os.Rename. Without configured checks, a completed transfer is replaced directly.
+Resume sends `Range` and `If-Match`. Appending requires a 206 response with matching strong ETag, final URL, offsets, total and response length. Changed representations, 412, 416 and invalid ranges restart a full download. Missing strong ETags, unknown lengths and legacy partials without valid metadata also restart. `DisableResume=true` always restarts. Configured size and checksum checks run before destination replacement; failures preserve the existing destination.
 
-Batch entry points clean `.download` files in configured directories (or the forced output directory) before and after execution. Resume across separate batches or processes is therefore not guaranteed. Cleanup may also remove other files with the same suffix in those directories; use dedicated download directories.
+Batch entry points no longer scan directories to delete `.download` files. Success removes the current task's resume metadata; unverifiable partials and failed integrity checks discard the current partial.
 
-Cleanup scans collected directories recursively, with no retention period or capacity budget. If both storage-dir and OutputForce are empty, the default current directory is not automatically added to the cleanup list.
+Callers must ensure a single downloader owns each destination/source pair and manage retention and capacity for abandoned partials and metadata. Do not modify partials while a download is active.
 
 ## Logging
 

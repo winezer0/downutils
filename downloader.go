@@ -98,14 +98,9 @@ func ExecuteDownloadsWithClientContext(ctx context.Context, options *DownOptions
 	}
 	CheckDuplicatePaths(downConfig, options.OutputForce)
 
-	// 下载前清理所有配置目录中的临时文件
-	cleanupAllIncompleteDownloads(downConfig, options.OutputForce)
-
-	// 处理所有配置组
+	// Each download owns its partial and identity; unrelated and interrupted
+	// downloads must survive batch boundaries.
 	result := processAllConfigGroups(ctx, httpClient, downConfig, options)
-
-	// 下载后再次清理未完成的下载文件
-	cleanupAllIncompleteDownloads(downConfig, options.OutputForce)
 
 	return result, nil
 }

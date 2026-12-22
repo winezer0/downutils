@@ -13,7 +13,7 @@ Go 文件下载库，支持 YAML 批量配置、同批次重试续传、文件�
 下载库使用 `github.com/winezer0/slogs` 的默认日志实例。宿主可通过 `slogs.Init` 或 `slogs.SetDefault` 配置日志。
 
 - **多源下载**：支持为每个文件配置多个下载 URL，自动尝试直到成功
-- **断点续传**：基于 URL 哈希的临时文件管理，支持同一批次重试时续传
+- **断点续传**：基于强 ETag 和范围校验，支持跨批次及进程续传
 - **文件校验**：支持 MD5/SHA1/SHA256 校验和文件大小验证
 - **安全替换**：临时文件通过配置的校验后才替换目标，校验失败保留原目标文件
 - **取消与超时**：Context 取消可传递到请求、调度、限速和重试等待；支持独立响应体读取空闲超时
@@ -22,7 +22,7 @@ Go 文件下载库，支持 YAML 批量配置、同批次重试续传、文件�
 - **下载限速**：基于令牌桶算法的速率控制
 - **智能更新**：灵活的更新策略，支持按小时/天数控制更新频率
 - **代理支持**：支持 HTTP 和 SOCKS5 代理
-- **自动清理**：下载前后自动清理未完成的临时文件
+- **片段管理**：成功后清理当前任务元数据，中断后保留可验证片段
 - **错误分类**：详细的错误类型分类，便于问题排查
 - **GitHub 支持**：自动转换 GitHub blob URL 为原始内容 URL
 - **最新 Release 下载**：按资产文件名模式解析 GitHub 最新 Release，并自动使用资产提供的 SHA-256 digest
@@ -206,9 +206,9 @@ func ExecuteDownloadsContext(ctx context.Context, options *DownOptions, config D
 func ExecuteDownloadsWithClientContext(ctx context.Context, options *DownOptions, config DownConfig, client *http.Client) (*DownloadResult, error)
 ```
 
-单项下载失败或取消通过 `DownloadResult.TaskInfos` 与 `FailedItems` 返回，顶层 `error` 可能仍为 `nil`，调用者应检查任务结果。`DownItem.MaxSize`（YAML：`max-size`）可限制最大文件字节数，包含未提供 Content-Length 的响应。URL 内容可能变化时，设置 `DownOptions.DisableResume = true`，每次尝试重新下载，避免拼接不同版本的数据。
+单项下载失败或取消通过 `DownloadResult.TaskInfos` 与 `FailedItems` 返回，顶层 `error` 可能仍为 `nil`，调用者应检查任务结果。`DownItem.MaxSize`（YAML：`max-size`）可限制最大文件字节数，包含未提供 Content-Length 的响应。续传会校验远端版本和范围；`DownOptions.DisableResume = true` 强制每次重新下载。
 
-可通过 `DownOptions.OnProgress` 接收下载字节进度。回调在执行下载的 goroutine 中同步运行，处理应尽量简短；`MaxConcurrent > 1` 时可能并发调用。`Total` 为 0 表示大小未知，续传时 `Downloaded` 包含已有的部分文件字节数。回调约每 100 毫秒触发一次，并在每次尝试开始和结束时触发；最终成功与否仍以任务结果为准。
+可通过 `DownOptions.OnProgress` 接收下载字节进度。回调在执行下载的 goroutine 中同步运行，处理应尽量简短；`MaxConcurrent > 1` 时可能并发调用。`TotalKnown` 区分已知零长度和未知长度，续传时 `Downloaded` 包含已有片段字节数。回调约每 100 毫秒触发一次，并在每次尝试开始和结束时触发；最终成功与否仍以任务结果为准。
 
 ```go
 options := downutils.NewDefaultDownOptions()
@@ -219,7 +219,7 @@ options.OnProgress = func(p downutils.Progress) {
 
 所有批量入口执行相同的配置和选项验证。自定义客户端必须非空，由调用方负责关闭空闲连接。
 
-`options == nil` 使用默认选项。`ProcessDownItems(client, items, options)` 是较低层的单组入口：它验证选项，但不会执行批量入口的任务字段验证、enable 过滤和前后清理，也没有公开的 Context 变体；通常应优先使用上述批量入口。
+`options == nil` 使用默认选项。`ProcessDownItems(client, items, options)` 是较低层的单组入口：它验证选项，但不会执行批量入口的任务字段验证和 enable 过滤，也没有公开的 Context 变体；通常应优先使用上述批量入口。
 
 #### LoadConfig
 
@@ -237,7 +237,7 @@ func LoadConfig(filename string) (DownConfig, error)
 
 ```go
 type DownOptions struct {
-    DisableResume  bool   // 每次尝试重新下载，适用于内容可变化的 URL
+    DisableResume  bool   // 强制每次尝试重新下载
     OutputForce    string // 强制保存目录（优先级最高）
     UpdateForce    bool   // 强制更新（忽略 KeepUpdated 策略）
     EnableForce    bool   // 强制启用（忽略 Enable 字段）
@@ -432,13 +432,13 @@ const (
 
 ## 续传与临时文件
 
-临时文件名为 `<目标路径>.<URL哈希>.download`。同一批次内的后续尝试可复用临时文件；服务器不支持 Range 时回退为完整下载。
+临时文件名为 `<目标路径>.<URL哈希>.download`，相邻 `.meta` 文件保存来源 URL、最终 URL、强 ETag 和总长度。失败或取消后保留可验证片段，后续批次或进程可继续下载。
 
-现有续传不校验 ETag/Last-Modified；内容可能变化的 URL 应设置 `DisableResume=true`。大小及校验和检查在临时文件上执行，通过后替换目标文件：Windows 使用 MoveFileEx，Linux/macOS 使用 os.Rename。未配置校验时，完成传输后直接替换。
+续传发送 `Range` 和 `If-Match`，仅在 206 响应的强 ETag、最终 URL、起止偏移、总长度和响应长度一致时追加；版本变化、412、416 或无效范围会重新完整下载。缺少强 ETag、长度未知或旧片段缺少有效元数据时从头下载。`DisableResume=true` 强制每次重新下载。大小及校验和检查通过后才替换目标文件；失败保留旧目标。
 
-批量下载入口在执行前后会清理配置目录（或强制输出目录）中的 `.download` 文件，因此不保证跨批次或跨进程续传。清理也可能涉及目录中的其他同后缀文件，建议使用专用下载目录。
+批量入口不再扫描删除目录中的 `.download` 文件。成功后删除当前任务的片段元数据；不可验证或校验失败的片段会被丢弃。
 
-清理会递归扫描收集到的目录，没有保留期限或容量预算。未配置 storage-dir 且 OutputForce 为空时，默认当前目录不会被自动加入清理列表。
+调用者应保证同一目标及来源 URL 只有一个下载者，并管理废弃片段及元数据的保留期限和容量。不要在下载活动期间修改片段。
 
 ## 日志配置
 

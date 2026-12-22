@@ -19,6 +19,7 @@ type Progress struct {
 	Module     string
 	FileName   string
 	Downloaded int64
+	TotalKnown bool // Distinguishes a known empty response from an unknown total.
 	Total      int64
 }
 
@@ -38,7 +39,7 @@ type DownItem struct {
 // DownOptions 下载配置选项，调用方传递额外的下载参数
 type DownOptions struct {
 	ReadIdleTimeout int            // Seconds without response-body data; zero disables this independent timeout.
-	DisableResume   bool           // Restart each attempt for mutable download URLs.
+	DisableResume   bool           // Disable version-validated partial reuse.
 	OutputForce     string         // 强制保存目录：不为空时优先级最高，始终使用此目录保存文件
 	UpdateForce     bool           // 强制更新：为 true 时忽略 KeepUpdated 策略，强制重新下载
 	EnableForce     bool           // 强制启用：为 true 时忽略 Enable 字段，强制下载所有任务
